@@ -1,0 +1,6 @@
+{
+  "name": "ERP لإدارة مصانع الكرتون والتغليف",
+  "description": "نظام ERP قابل للتخصيص لإدارة مصانع الكرتون والتغليف - تطوير Abdullah El-Habbal",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

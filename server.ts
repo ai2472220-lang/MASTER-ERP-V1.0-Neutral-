@@ -1,0 +1,947 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import fs from 'fs';
+import { createServer as createViteServer } from 'vite';
+import { initializeApp } from 'firebase/app';
+import { getFirestore, doc, getDoc, setDoc, deleteDoc } from 'firebase/firestore';
+import { factoryConfig } from './src/config/factoryConfig';
+import { 
+  Supplier, Customer, Order, ClichePlate, ProductionLine, 
+  InventoryItem, Expense, Revenue, ManufacturingProgress, OperationalLog, ERPBackup,
+  Employee, ZincPlate, PrintingPress, User, Lead
+} from './src/types';
+
+// Commercial deployments are identified by ERP_FACTORY_ID or dynamic factoryId in settings.
+// Firebase can be configured through environment variables; a local config file is optional for development.
+function getActiveFactoryId(db?: any): string {
+  if (process.env.ERP_FACTORY_ID) {
+    return process.env.ERP_FACTORY_ID;
+  }
+  if (db && db.settings && db.settings.factoryId) {
+    return db.settings.factoryId;
+  }
+  return factoryConfig.id;
+}
+
+let firebaseAppConfig: any = null;
+try {
+  const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
+  if (fs.existsSync(configPath)) {
+    firebaseAppConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+  } else if (process.env.FIREBASE_PROJECT_ID) {
+    firebaseAppConfig = {
+      projectId: process.env.FIREBASE_PROJECT_ID,
+      appId: process.env.FIREBASE_APP_ID,
+      apiKey: process.env.FIREBASE_API_KEY,
+      authDomain: process.env.FIREBASE_AUTH_DOMAIN,
+      firestoreDatabaseId: process.env.FIREBASE_FIRESTORE_DATABASE_ID,
+      storageBucket: process.env.FIREBASE_STORAGE_BUCKET,
+      messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID,
+    };
+  }
+} catch (e) {
+  console.error('Firebase configuration is unavailable:', e);
+}
+
+const app = express();
+const PORT = 3000;
+const DB_PATH = path.join(process.cwd(), 'database.json');
+const BACKUPS_DIR = path.join(process.cwd(), 'backups');
+
+let firestoreDb: any = null;
+if (firebaseAppConfig) {
+  try {
+    const firebaseApp = initializeApp(firebaseAppConfig);
+    firestoreDb = getFirestore(firebaseApp, firebaseAppConfig.firestoreDatabaseId);
+    const defaultFactoryId = process.env.FACTORY_ID || 'tenant-isolated';
+    console.log("Firebase Web SDK initialized successfully for factory:", defaultFactoryId, "(Project ID:", firebaseAppConfig.projectId, "Database ID:", firebaseAppConfig.firestoreDatabaseId, ")");
+  } catch (e) {
+    console.error("Failed to initialize Firestore on express server:", e);
+  }
+}
+
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+  }
+}
+
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: "SERVER_ADMIN",
+      email: "server@container.local",
+    },
+    operationType,
+    path
+  };
+  console.error('[Firestore Error Details]:', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+app.use(express.json({ limit: '50mb' }));
+
+// Ensure backups directory exists
+if (!fs.existsSync(BACKUPS_DIR)) {
+  fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+}
+
+// Commercial bootstrap: empty operational data + factory configuration
+const INITIAL_DATABASE = {
+  leads: [] as Lead[],
+  suppliers: [] as Supplier[],
+
+  customers: [] as Customer[],
+
+  orders: [] as Order[],
+
+  cliches: [] as ClichePlate[],
+
+  productionLines: factoryConfig.productionLines as ProductionLine[],
+
+  inventory: [] as InventoryItem[],
+
+  expenses: [] as Expense[],
+
+  revenues: [] as Revenue[],
+
+  manufacturingProgress: [] as ManufacturingProgress[],
+
+  operationalLogs: [] as OperationalLog[],
+
+  backups: [] as ERPBackup[],
+
+  employees: [] as Employee[],
+
+  zincPlates: [] as ZincPlate[],
+
+  printingPresses: factoryConfig.printingPresses as PrintingPress[],
+
+  expenseCategories: factoryConfig.expenseCategories as string[],
+
+  users: factoryConfig.users as User[],
+
+  settings: {
+    ...factoryConfig.pricing,
+    publicProfile: factoryConfig.publicProfile,
+    internalProfile: factoryConfig.internalProfile,
+  },
+};
+
+// Load database or bootstrap with default data if missing
+if (!fs.existsSync(DB_PATH)) {
+  fs.writeFileSync(DB_PATH, JSON.stringify(INITIAL_DATABASE, null, 2), 'utf-8');
+}
+
+function getBackupType(b: any): 'auto' | 'manual' | 'pre_clean_slate' | 'pre_restore' {
+  if (b.type) return b.type;
+  if (b.filename?.includes('pre_clean_slate') || b.id?.startsWith('back_pre_clean_')) return 'pre_clean_slate';
+  if (b.filename?.includes('pre_restore') || b.id?.startsWith('back_pre_restore_')) return 'pre_restore';
+  if (b.autoGenerated === true || b.filename?.startsWith('backup_auto_')) return 'auto';
+  return 'manual';
+}
+
+async function pruneOldAutoBackups(db: any) {
+  try {
+    const factoryId = getActiveFactoryId(db);
+    const autoBackups = (db.backups || []).filter((b: any) => getBackupType(b) === 'auto');
+    if (autoBackups.length > 7) {
+      // Sort oldest first (ascending by timestamp/date)
+      autoBackups.sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime());
+      const toDeleteCount = autoBackups.length - 7;
+      const toDelete = autoBackups.slice(0, toDeleteCount);
+
+      for (const oldest of toDelete) {
+        // 1. Delete local file from backups/
+        const oldestPath = path.join(BACKUPS_DIR, oldest.filename);
+        if (fs.existsSync(oldestPath)) {
+          try {
+            fs.unlinkSync(oldestPath);
+            console.log(`[Auto-Backup Retention] Deleted old local backup file: ${oldest.filename}`);
+          } catch (err) {
+            console.error(`[Auto-Backup Retention Error deleting local file]:`, err);
+          }
+        }
+
+        // 2. Delete cloud document from Firestore
+        if (firestoreDb) {
+          try {
+            const backupDocRef = doc(firestoreDb, 'config_backups', factoryId, oldest.filename);
+            await deleteDoc(backupDocRef);
+            console.log(`[Firestore Auto-Backup Retention] Deleted old cloud backup doc: ${oldest.filename}`);
+          } catch (cloudErr) {
+            console.error('[Firestore Auto-Backup Deletion Error]:', cloudErr);
+          }
+        }
+
+        // 3. Remove from database backups list
+        db.backups = db.backups.filter((b: any) => b.id !== oldest.id);
+      }
+    }
+  } catch (err) {
+    console.error('[Auto-Backup Retention Error]:', err);
+  }
+}
+
+async function checkAndCreateAutoBackup(db: any) {
+  try {
+    const factoryId = getActiveFactoryId(db);
+    const factoryName = db.settings?.publicProfile?.factoryName || 'مصنع الكرتون';
+    const todayStr = new Date().toISOString().split('T')[0]; // "2026-08-15"
+    db.backups = db.backups || [];
+    
+    // Check if there is already an auto-generated backup for today
+    const hasTodayAutoBackup = db.backups.some((b: any) => {
+      const isAuto = getBackupType(b) === 'auto';
+      return isAuto && b.date && b.date.startsWith(todayStr);
+    });
+
+    if (!hasTodayAutoBackup) {
+      const dateStr = todayStr + '_auto_' + Date.now();
+      const filename = `backup_auto_${dateStr}.json`;
+      const backupFilePath = path.join(BACKUPS_DIR, filename);
+
+      if (!fs.existsSync(BACKUPS_DIR)) {
+        fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+      }
+
+      // Step 1: Write copy of the database snapshot to backups folder on disk
+      fs.writeFileSync(backupFilePath, JSON.stringify(db, null, 2), 'utf-8');
+
+      // Step 2 & 3: Verify Success of the new backup
+      if (!fs.existsSync(backupFilePath)) {
+        console.error('[Auto-Backup Verification Failed]: File was not created.');
+        return false;
+      }
+      const stats = fs.statSync(backupFilePath);
+      if (stats.size === 0) {
+        console.error('[Auto-Backup Verification Failed]: File is 0 bytes.');
+        return false;
+      }
+
+      // Step 4: Sync backup copy safely to Firestore
+      if (firestoreDb) {
+        try {
+          const backupDocRef = doc(firestoreDb, 'config_backups', factoryId, filename);
+          await setDoc(backupDocRef, {
+            payload: JSON.stringify(db),
+            factoryId,
+            factoryName,
+            lastUpdated: Date.now()
+          });
+          console.log(`[Firestore Auto-Backup] Synced ${filename} to Cloud for factory ${factoryId}.`);
+        } catch (err) {
+          console.error(`[Firestore Auto-Backup Failure] ${filename}:`, err);
+        }
+      }
+
+      const sizeKB = (stats.size / 1024).toFixed(1) + ' KB';
+
+      const autoBackupRecord: ERPBackup = {
+        id: 'back_auto_' + Date.now(),
+        filename: filename,
+        date: new Date().toISOString().replace('T', ' ').substring(0, 19),
+        size: sizeKB,
+        autoGenerated: true,
+        type: 'auto',
+        factoryId,
+        factoryName
+      };
+
+      // Add new backup to database records list
+      db.backups = [autoBackupRecord, ...db.backups];
+
+      // Step 5: After successful creation and verification, prune oldest automatic backups exceeding 7
+      await pruneOldAutoBackups(db);
+      
+      // Save database with the new automatic backup record and updated list
+      await writeDB(db);
+      console.log(`[Auto-Backup] Created and verified successfully: ${filename}. Retention applied (7 auto backups max).`);
+      return true;
+    } else {
+      // Also apply retention cleanup if existing list exceeds 7 auto backups
+      const autoBackups = (db.backups || []).filter((b: any) => getBackupType(b) === 'auto');
+      if (autoBackups.length > 7) {
+        await pruneOldAutoBackups(db);
+        await writeDB(db);
+      }
+    }
+  } catch (err) {
+    console.error('[Auto-Backup] Error:', err);
+  }
+  return false;
+}
+
+let cachedMemoryDb: any = null;
+
+function ensureDbSchemaDefaults(db: any) {
+  let dirty = false;
+  if (!Array.isArray(db.leads)) {
+    db.leads = [];
+    dirty = true;
+  }
+  if (!Array.isArray(db.employees)) {
+    db.employees = [];
+    dirty = true;
+  }
+  if (!Array.isArray(db.zincPlates)) {
+    db.zincPlates = [];
+    dirty = true;
+  }
+  if (!Array.isArray(db.printingPresses)) {
+    db.printingPresses = INITIAL_DATABASE.printingPresses;
+    dirty = true;
+  }
+  if (!Array.isArray(db.expenseCategories)) {
+    db.expenseCategories = INITIAL_DATABASE.expenseCategories;
+    dirty = true;
+  }
+  if (!Array.isArray(db.users)) {
+    db.users = INITIAL_DATABASE.users;
+    dirty = true;
+  }
+  if (!db.settings) {
+    db.settings = { ...INITIAL_DATABASE.settings };
+    dirty = true;
+  } else {
+    // Ensure all individual keys are present
+    let merged = false;
+    for (const key of Object.keys(INITIAL_DATABASE.settings)) {
+      if (db.settings[key] === undefined) {
+        db.settings[key] = (INITIAL_DATABASE.settings as any)[key];
+        merged = true;
+      }
+    }
+    if (merged) dirty = true;
+  }
+  if (!Array.isArray(db.suppliers)) { db.suppliers = []; dirty = true; }
+  if (!Array.isArray(db.customers)) { db.customers = []; dirty = true; }
+  if (!Array.isArray(db.orders)) { db.orders = []; dirty = true; }
+  if (!Array.isArray(db.cliches) && !Array.isArray(db.clichePlates)) { db.cliches = []; db.clichePlates = []; dirty = true; }
+  if (!Array.isArray(db.inventory)) { db.inventory = []; dirty = true; }
+  if (!Array.isArray(db.expenses)) { db.expenses = []; dirty = true; }
+  if (!Array.isArray(db.revenues)) { db.revenues = []; dirty = true; }
+  if (!Array.isArray(db.manufacturingProgress)) { db.manufacturingProgress = []; dirty = true; }
+  if (!Array.isArray(db.productionLines)) { db.productionLines = INITIAL_DATABASE.productionLines; dirty = true; }
+  if (!Array.isArray(db.backups)) { db.backups = []; dirty = true; }
+  return dirty;
+}
+
+async function readDB(forceFresh: boolean = true) {
+  const currentFactoryId = getActiveFactoryId(cachedMemoryDb);
+  // If firestore is connected, try to fetch the absolute latest state
+  if (firestoreDb && (forceFresh || !cachedMemoryDb)) {
+    try {
+      console.log(`[Firestore DB] Fetching fresh database state from cloud for factory ${currentFactoryId}...`);
+      const docRef = doc(firestoreDb, 'erp_data', currentFactoryId, 'global_state');
+      let docSnap;
+      try {
+        docSnap = await getDoc(docRef);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `erp_data/${currentFactoryId}/global_state`);
+      }
+
+      if (docSnap && docSnap.exists()) {
+        const cloudData = docSnap.data();
+        if (cloudData && cloudData.payload) {
+          const parsed = JSON.parse(cloudData.payload);
+          cachedMemoryDb = parsed;
+          // Synchronize local disk file
+          fs.writeFileSync(DB_PATH, JSON.stringify(parsed, null, 2), 'utf-8');
+          
+          const dirty = ensureDbSchemaDefaults(cachedMemoryDb);
+          if (dirty) {
+            await writeDB(cachedMemoryDb);
+          } else {
+            // Check backups
+            await checkAndCreateAutoBackup(cachedMemoryDb);
+          }
+          return cachedMemoryDb;
+        }
+      }
+    } catch (e: any) {
+      console.error("[Firestore DB] Could not sync with cloud. Falling back to local disk storage seamlessly. Details:", e.message || e);
+    }
+  }
+
+  // Fallback to memory or disk cache
+  if (cachedMemoryDb) {
+    return cachedMemoryDb;
+  }
+
+  try {
+    if (fs.existsSync(DB_PATH)) {
+      const raw = fs.readFileSync(DB_PATH, 'utf-8');
+      cachedMemoryDb = JSON.parse(raw);
+    } else {
+      cachedMemoryDb = { ...INITIAL_DATABASE };
+    }
+  } catch (err) {
+    console.error("[Local DB] Failed reading local database file. Reverting to empty bootstrap template.", err);
+    cachedMemoryDb = { ...INITIAL_DATABASE };
+  }
+
+  const dirty = ensureDbSchemaDefaults(cachedMemoryDb);
+  if (dirty) {
+    fs.writeFileSync(DB_PATH, JSON.stringify(cachedMemoryDb, null, 2), 'utf-8');
+  }
+  await checkAndCreateAutoBackup(cachedMemoryDb);
+  return cachedMemoryDb;
+}
+
+async function writeDB(data: any, customFactoryId?: string) {
+  try {
+    if (data && typeof data === 'object') {
+      data.lastUpdated = Date.now();
+    }
+    cachedMemoryDb = data;
+    // Write locally
+    fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2), 'utf-8');
+
+    // Sync to Firestore cloud
+    const factoryId = customFactoryId || getActiveFactoryId(data);
+    if (firestoreDb) {
+      const docRef = doc(firestoreDb, 'erp_data', factoryId, 'global_state');
+      try {
+        await setDoc(docRef, {
+          payload: JSON.stringify(data),
+          factoryId,
+          lastUpdated: Date.now()
+        });
+        console.log(`[Firestore DB] Successfully saved and synced state to Firestore for factory: ${factoryId}!`);
+      } catch (err) {
+        console.error("[Firestore DB Sync Failure] Failed writing to cloud (the local file was still saved successfully):", err);
+      }
+    }
+    return true;
+  } catch (err: any) {
+    console.error("[Local DB] Failed persisting database:", err);
+    return false;
+  }
+}
+
+// REST API Endpoints
+
+// 0. Factory Tenant Management Endpoints
+app.get('/api/erp/factory', async (req, res) => {
+  try {
+    const db = await readDB();
+    const settings = db.settings || {};
+    const factoryId = getActiveFactoryId(db);
+    const factoryName = settings.publicProfile?.factoryName || '';
+    const isInitialized = Boolean(settings.isInitialized && factoryName && factoryName !== 'مصنع الكرتون');
+
+    res.json({
+      isInitialized,
+      factoryId,
+      factoryName,
+      legalName: settings.internalProfile?.legalName || '',
+      address: settings.publicProfile?.publicAddress || '',
+      phone: settings.publicProfile?.phone || '',
+      logo: settings.publicProfile?.logo || '',
+      settings
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'تعذر جلب بيانات هوية المصنع', details: String(err) });
+  }
+});
+
+app.post('/api/erp/factory/init', async (req, res) => {
+  try {
+    const { factoryName, legalName, address, phone, logo } = req.body || {};
+    if (!factoryName || !factoryName.trim()) {
+      return res.status(400).json({ error: 'اسم المصنع مطلوب لإتمام التهيئة' });
+    }
+
+    const trimmedName = factoryName.trim();
+    const newFactoryId = 'factory_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+
+    // Completely clean operational state for the new factory
+    const cleanDatabase = {
+      leads: [] as Lead[],
+      suppliers: [] as Supplier[],
+      customers: [] as Customer[],
+      orders: [] as Order[],
+      cliches: [] as ClichePlate[],
+      clichePlates: [] as ClichePlate[],
+      inventory: [] as InventoryItem[],
+      expenses: [] as Expense[],
+      revenues: [] as Revenue[],
+      manufacturingProgress: [] as ManufacturingProgress[],
+      operationalLogs: [] as OperationalLog[],
+      backups: [] as ERPBackup[],
+      employees: [] as Employee[],
+      zincPlates: [] as ZincPlate[],
+      productionLines: factoryConfig.productionLines as ProductionLine[],
+      printingPresses: factoryConfig.printingPresses as PrintingPress[],
+      expenseCategories: factoryConfig.expenseCategories as string[],
+      users: factoryConfig.users as User[],
+      settings: {
+        ...factoryConfig.pricing,
+        factoryId: newFactoryId,
+        isInitialized: true,
+        publicProfile: {
+          ...factoryConfig.publicProfile,
+          factoryName: trimmedName,
+          publicAddress: (address && address.trim()) || factoryConfig.publicProfile.publicAddress,
+          phone: (phone && phone.trim()) || '',
+          whatsapp: (phone && phone.trim()) || '',
+          logo: (logo && logo.trim()) || ''
+        },
+        internalProfile: {
+          ...factoryConfig.internalProfile,
+          legalName: (legalName && legalName.trim()) || ''
+        }
+      },
+      lastUpdated: Date.now()
+    };
+
+    const success = await writeDB(cleanDatabase, newFactoryId);
+    if (!success) {
+      return res.status(500).json({ error: 'فشل في حفظ بيانات تهيئة المصنع الجديد' });
+    }
+
+    console.log(`[Factory Tenant Initialized] Successfully initialized new factory: "${trimmedName}" (${newFactoryId})`);
+
+    return res.json({
+      message: `تمت تهيئة وتشغيل مصنع (${trimmedName}) بنجاح!`,
+      status: 'success',
+      factoryId: newFactoryId,
+      factoryName: trimmedName,
+      database: cleanDatabase
+    });
+  } catch (err: any) {
+    console.error('Error during factory initialization:', err);
+    return res.status(500).json({ error: 'حدث خطأ أثناء تهيئة المصنع: ' + (err.message || String(err)) });
+  }
+});
+
+// 1. Unified Fetch Endpoints
+app.get('/api/erp/data', async (req, res) => {
+  const db = await readDB();
+  res.json(db);
+});
+
+app.get('/api/erp/database', async (req, res) => {
+  const db = await readDB();
+  res.json(db);
+});
+
+// 2. Generic Save Endpoints
+app.post('/api/erp/save', async (req, res) => {
+  const updatedData = req.body;
+  const success = await writeDB(updatedData);
+  if (success) {
+    res.json({ message: 'تم حفظ البيانات بنجاح', status: 'success' });
+  } else {
+    res.status(500).json({ error: 'عطل في حفظ الملفات', status: 'error' });
+  }
+});
+
+app.post('/api/erp/database', async (req, res) => {
+  const db = await readDB();
+  const updatedFields = req.body;
+
+  // Conflict/Overwrite Protection for multi-device restore sync on startup
+  if (updatedFields.isStartupRestore) {
+    if (db.lastUpdated && updatedFields.lastUpdated && updatedFields.lastUpdated <= db.lastUpdated) {
+      // The server has a newer or identical modification state. Do not overwrite.
+      return res.json({
+        message: 'بيانات الخادم أحدث، تم تحميل البيانات المحدثة بدلاً من استعادة القديم',
+        status: 'success',
+        dbValue: db
+      });
+    }
+  }
+
+  // Regular write or valid (newer) restoration
+  const newDb = { ...db, ...updatedFields };
+  delete newDb.isStartupRestore; // don't persist client control flag to database.json
+
+  const success = await writeDB(newDb);
+  if (success) {
+    res.json({ 
+      message: 'تم حفظ البيانات بنجاح في قاعدة البيانات المشتركة', 
+      status: 'success',
+      dbValue: newDb
+    });
+  } else {
+    res.status(500).json({ error: 'عطل في حفظ تعديلات قاعدة البيانات', status: 'error' });
+  }
+});
+
+// 3. Spreadsheet Import Endpoint
+app.post('/api/erp/import', async (req, res) => {
+  const importObj = req.body;
+  const db = await readDB();
+  const newDb = { ...db, ...importObj };
+  const success = await writeDB(newDb);
+  if (success) {
+    res.json({ message: 'تم استيراد الملف وتوحيد خطوط قاعدة البيانات فورا', status: 'success' });
+  } else {
+    res.status(500).json({ error: 'عطل في عملية الاستيراد الفني' });
+  }
+});
+
+
+// 4. Backup Management Endpoint
+app.post('/api/erp/backup', async (req, res) => {
+  const db = await readDB();
+  const currentFactoryId = getActiveFactoryId(db);
+  const currentFactoryName = db.settings?.publicProfile?.factoryName || 'مصنع الكرتون';
+  const isAuto = req.body?.autoGenerated === true;
+  const dateStr = new Date().toISOString().split('T')[0] + (isAuto ? '_auto_' : '_') + Date.now();
+  const filename = isAuto ? `backup_auto_${dateStr}.json` : `backup_${dateStr}.json`;
+  const backupFilePath = path.join(BACKUPS_DIR, filename);
+
+  try {
+    if (!fs.existsSync(BACKUPS_DIR)) {
+      fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+    }
+
+    // Write copy to backups directory
+    fs.writeFileSync(backupFilePath, JSON.stringify(db, null, 2), 'utf-8');
+
+    // Sync backup safely to Firestore cloud
+    if (firestoreDb) {
+      try {
+        const backupDocRef = doc(firestoreDb, 'config_backups', currentFactoryId, filename);
+        await setDoc(backupDocRef, {
+          payload: JSON.stringify(db),
+          factoryId: currentFactoryId,
+          factoryName: currentFactoryName,
+          lastUpdated: Date.now()
+        });
+        console.log(`[Firestore ${isAuto ? 'Auto' : 'Manual'} Backup] Synced ${filename} to Firestore for factory ${currentFactoryId}.`);
+      } catch (err) {
+        console.error(`[Firestore Backup Failure] ${filename}:`, err);
+      }
+    }
+
+    // Record the backup inside database log
+    const stats = fs.statSync(backupFilePath);
+    const sizeKB = (stats.size / 1024).toFixed(1) + ' KB';
+    
+    const newBackupRecord: ERPBackup = {
+      id: (isAuto ? 'back_auto_' : 'back_') + Date.now(),
+      filename: filename,
+      date: new Date().toISOString().replace('T', ' ').substring(0, 19),
+      size: sizeKB,
+      autoGenerated: isAuto,
+      type: isAuto ? 'auto' : 'manual',
+      factoryId: currentFactoryId,
+      factoryName: currentFactoryName
+    };
+
+    db.backups = [newBackupRecord, ...(db.backups || [])];
+
+    if (isAuto) {
+      await pruneOldAutoBackups(db);
+    }
+
+    await writeDB(db);
+
+    res.json({ message: 'تم إنشاء نسخة احتياطية إضافية بنجاح', status: 'success', backup: newBackupRecord });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل في إنشاء النسخة الاحتياطية المخصصة', details: String(err) });
+  }
+});
+
+// 5. Restore Management Endpoint
+app.post('/api/erp/restore/:id', async (req, res) => {
+  const db = await readDB();
+  const currentFactoryId = getActiveFactoryId(db);
+  const backupRecord = db.backups.find((b: any) => b.id === req.params.id);
+  if (!backupRecord) {
+    return res.status(404).json({ error: 'لم يتم العثور على سجل النسخة المحددة' });
+  }
+
+  // Cross-tenant restore protection
+  if (backupRecord.factoryId && backupRecord.factoryId !== currentFactoryId) {
+    return res.status(400).json({ 
+      error: `تحذير أمان: هذه النسخة الاحتياطية تنتمي لمصنع آخر (${backupRecord.factoryName || backupRecord.factoryId}) ولا يمكن استعادتها داخل المصنع الحالي منعاً لتداخل البيانات.` 
+    });
+  }
+
+  const backupPath = path.join(BACKUPS_DIR, backupRecord.filename);
+  if (!fs.existsSync(backupPath)) {
+    // Check if it is the pre-loaded manual backup
+    if (backupRecord.filename === 'backup_manual_2026-05-15.json') {
+      await writeDB(INITIAL_DATABASE);
+      return res.json({ message: 'تم استعادة النظام إلى الإعدادات الأساسية الافتراضية بنجاح', status: 'success' });
+    }
+
+    // If not found on local disk, try downloading it from Firestore
+    if (firestoreDb) {
+      try {
+        console.log(`[Firestore Restore] Downloading ${backupRecord.filename} from cloud...`);
+        const backupDocRef = doc(firestoreDb, 'config_backups', currentFactoryId, backupRecord.filename);
+        const backupSnap = await getDoc(backupDocRef);
+        if (backupSnap && backupSnap.exists()) {
+          const backupData = backupSnap.data();
+          if (backupData && backupData.payload) {
+            fs.writeFileSync(backupPath, backupData.payload, 'utf-8');
+            console.log(`[Firestore Restore] Downloaded and cached backup locally.`);
+          }
+        }
+      } catch (err) {
+        console.error("Failed downloading backup from Firestore:", err);
+      }
+    }
+    
+    if (!fs.existsSync(backupPath)) {
+      return res.status(404).json({ error: 'ملف السورس الاحتياطي غير معثور عليه على القرص الصلب أو السحابي' });
+    }
+  }
+
+  try {
+    // Create Pre-Restore snapshot for safety before overwriting
+    try {
+      const preRestoreDateStr = new Date().toISOString().split('T')[0] + '_pre_restore_' + Date.now();
+      const preRestoreFilename = `backup_${preRestoreDateStr}.json`;
+      const preRestorePath = path.join(BACKUPS_DIR, preRestoreFilename);
+      fs.writeFileSync(preRestorePath, JSON.stringify(db, null, 2), 'utf-8');
+      if (fs.existsSync(preRestorePath)) {
+        const stats = fs.statSync(preRestorePath);
+        const sizeKB = (stats.size / 1024).toFixed(1) + ' KB';
+        const preRestoreRecord: ERPBackup = {
+          id: 'back_pre_restore_' + Date.now(),
+          filename: preRestoreFilename,
+          date: new Date().toISOString().replace('T', ' ').substring(0, 19),
+          size: sizeKB,
+          autoGenerated: false,
+          type: 'pre_restore',
+          factoryId: currentFactoryId,
+          factoryName: db.settings?.publicProfile?.factoryName || 'مصنع الكرتون'
+        };
+        if (firestoreDb) {
+          try {
+            const bDoc = doc(firestoreDb, 'config_backups', currentFactoryId, preRestoreFilename);
+            await setDoc(bDoc, { 
+              payload: JSON.stringify(db), 
+              factoryId: currentFactoryId,
+              factoryName: db.settings?.publicProfile?.factoryName || 'مصنع الكرتون',
+              lastUpdated: Date.now() 
+            });
+          } catch(e) {}
+        }
+        db.backups = [preRestoreRecord, ...(db.backups || [])];
+      }
+    } catch(e) {
+      console.error("Pre-restore snapshot error:", e);
+    }
+
+    const rawBackup = fs.readFileSync(backupPath, 'utf-8');
+    const restoredData = JSON.parse(rawBackup);
+    // Preserving the logs of backups during restore so they can revert if needed
+    restoredData.backups = db.backups;
+    await writeDB(restoredData);
+    res.json({ message: 'تمت استعادة البيانات بنجاح تام للمصنع', status: 'success' });
+  } catch (err) {
+    res.status(500).json({ error: 'عطل في قرائة واسترداد ملف النسخة الاحتياطية', details: String(err) });
+  }
+});
+
+// 6. Clean Slate Reset: Wipe Operational Data & Start Fresh (Protected with Password & Mandatory Pre-Reset Backup)
+app.post('/api/erp/reset', async (req, res) => {
+  try {
+    const { password, username } = req.body || {};
+
+    if (!password || typeof password !== 'string' || !password.trim()) {
+      return res.status(400).json({ 
+        error: 'يرجى إدخال كلمة المرور للتأكيد.', 
+        status: 'missing_password' 
+      });
+    }
+
+    const db = await readDB();
+
+    // 1. Password Verification against admin or authorized users in database
+    const adminUser = (db.users || []).find((u: any) => u.role === 'admin');
+    const matchedUser = (db.users || []).find((u: any) => u.username === username);
+
+    const expectedAdminPassword = adminUser?.password !== undefined ? adminUser.password : '123';
+    const expectedUserPassword = matchedUser?.password !== undefined ? matchedUser.password : expectedAdminPassword;
+
+    const trimmedInput = password.trim();
+    const isPasswordCorrect = (trimmedInput === expectedAdminPassword || trimmedInput === expectedUserPassword);
+
+    if (!isPasswordCorrect) {
+      return res.status(401).json({ 
+        error: 'كلمة المرور غير صحيحة. تم إلغاء العملية لحماية البيانات.', 
+        status: 'unauthorized' 
+      });
+    }
+
+    // 2. Mandatory Pre-Reset Backup Creation
+    const dateStr = new Date().toISOString().split('T')[0] + '_pre_clean_slate_' + Date.now();
+    const backupFilename = `backup_${dateStr}.json`;
+    const backupFilePath = path.join(BACKUPS_DIR, backupFilename);
+
+    let backupSuccess = false;
+    let newBackupRecord: ERPBackup | null = null;
+
+    try {
+      if (!fs.existsSync(BACKUPS_DIR)) {
+        fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+      }
+
+      // Write snapshot to local backup directory
+      fs.writeFileSync(backupFilePath, JSON.stringify(db, null, 2), 'utf-8');
+
+      if (fs.existsSync(backupFilePath)) {
+        const stats = fs.statSync(backupFilePath);
+        const sizeKB = (stats.size / 1024).toFixed(1) + ' KB';
+        
+        const currentFactoryId = getActiveFactoryId(db);
+        const currentFactoryName = db.settings?.publicProfile?.factoryName || 'مصنع الكرتون';
+        newBackupRecord = {
+          id: 'back_pre_clean_' + Date.now(),
+          filename: backupFilename,
+          date: new Date().toISOString().replace('T', ' ').substring(0, 19),
+          size: sizeKB,
+          autoGenerated: false,
+          type: 'pre_clean_slate',
+          factoryId: currentFactoryId,
+          factoryName: currentFactoryName
+        };
+
+        // Sync backup copy safely to Firestore
+        if (firestoreDb) {
+          try {
+            const backupDocRef = doc(firestoreDb, 'config_backups', currentFactoryId, backupFilename);
+            await setDoc(backupDocRef, {
+              payload: JSON.stringify(db),
+              factoryId: currentFactoryId,
+              factoryName: currentFactoryName,
+              lastUpdated: Date.now()
+            });
+            console.log(`[Firestore Pre-Reset Backup] Synced ${backupFilename} to Firestore for factory ${currentFactoryId}.`);
+          } catch (cloudErr) {
+            console.error('[Firestore Pre-Reset Backup Error]:', cloudErr);
+          }
+        }
+
+        backupSuccess = true;
+      }
+    } catch (backupErr) {
+      console.error('[Pre-Reset Backup Error]:', backupErr);
+      backupSuccess = false;
+    }
+
+    // 3. Strict Safety: If backup failed, abort immediately and DO NOT delete anything
+    if (!backupSuccess || !newBackupRecord) {
+      return res.status(500).json({ 
+        error: 'تعذر إنشاء النسخة الاحتياطية، لذلك لم يتم حذف أي بيانات.', 
+        status: 'backup_failed' 
+      });
+    }
+
+    // 4. Construct Clean Slate Database (Wipes operational and mock records, preserves system configurations and users)
+    const updatedBackups = [newBackupRecord, ...(db.backups || [])];
+
+    const cleanDb = {
+      // Wiped Operational Collections (Clean Empty State)
+      suppliers: [] as Supplier[],
+      customers: [] as Customer[],
+      orders: [] as Order[],
+      cliches: [] as ClichePlate[],
+      clichePlates: [] as ClichePlate[],
+      inventory: [] as InventoryItem[],
+      expenses: [] as Expense[],
+      revenues: [] as Revenue[],
+      manufacturingProgress: [] as ManufacturingProgress[],
+      employees: [] as Employee[],
+      zincPlates: [] as ZincPlate[],
+      leads: [] as Lead[],
+      logsList: [] as OperationalLog[],
+
+      // Preserved Production Infrastructure (idle status)
+      productionLines: (db.productionLines || INITIAL_DATABASE.productionLines).map((line: any) => ({
+        ...line,
+        status: line.status === 'maintenance' ? 'maintenance' : 'idle',
+        currentOrderID: undefined,
+        currentOrderNumber: undefined
+      })),
+
+      printingPresses: (db.printingPresses || INITIAL_DATABASE.printingPresses).map((press: any) => ({
+        ...press,
+        status: press.status === 'maintenance' ? 'maintenance' : 'idle'
+      })),
+
+      // Preserved Core Configurations, Users & Settings
+      expenseCategories: db.expenseCategories || INITIAL_DATABASE.expenseCategories,
+      users: db.users || INITIAL_DATABASE.users,
+      settings: db.settings || INITIAL_DATABASE.settings,
+      backups: updatedBackups,
+      lastUpdated: Date.now()
+    };
+
+    // 5. Save the clean database state
+    const writeSuccess = await writeDB(cleanDb);
+
+    if (writeSuccess) {
+      console.log('[ERP Clean Slate] Operational records wiped and reset cleanly. Pre-reset backup saved as:', backupFilename);
+      return res.json({ 
+        message: 'تم مسح البيانات التشغيلية وبدء النظام بسجلات نظيفة بنجاح. تم حفظ نسخة احتياطية آمنة قبل المسح.', 
+        status: 'success',
+        dbValue: cleanDb
+      });
+    } else {
+      return res.status(500).json({ 
+        error: 'فشل في حفظ حالة قاعدة البيانات النظيفة.', 
+        status: 'write_failed' 
+      });
+    }
+  } catch (error: any) {
+    console.error('[ERP Reset Error]:', error);
+    return res.status(500).json({ 
+      error: 'حدث خطأ أثناء معالجة الطلب: ' + (error.message || String(error)), 
+      status: 'error' 
+    });
+  }
+});
+
+// Vite middleware for rendering and SPA serving configuration
+async function startServer() {
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    // Serve client router fallback
+    app.get('*', (req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server fully booting, listening on: http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

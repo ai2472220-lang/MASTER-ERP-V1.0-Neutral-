@@ -1,0 +1,10 @@
+{
+  "entities": {
+    "ERPDataList": { "title": "ERP Data List", "description": "Factory-isolated ERP state", "type": "object", "properties": { "payload": { "type": "string" }, "lastUpdated": { "type": "number" } } },
+    "ERPBackup": { "title": "ERP Backup", "description": "Factory-isolated backup snapshot", "type": "object", "properties": { "payload": { "type": "string" }, "lastUpdated": { "type": "number" } } }
+  },
+  "firestore": {
+    "/erp_data/{factoryId}/global_state": { "schema": "ERPDataList", "description": "Current ERP state for one factory deployment" },
+    "/config_backups/{factoryId}/{backupId}": { "schema": "ERPBackup", "description": "Backup snapshot for one factory deployment" }
+  }
+}

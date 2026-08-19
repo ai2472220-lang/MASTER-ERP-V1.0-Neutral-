@@ -1,0 +1,77 @@
+{
+  "suppliers": [],
+  "customers": [],
+  "orders": [],
+  "cliches": [],
+  "clichePlates": [],
+  "inventory": [],
+  "expenses": [],
+  "revenues": [],
+  "manufacturingProgress": [],
+  "employees": [],
+  "zincPlates": [],
+  "leads": [],
+  "logsList": [],
+  "productionLines": [],
+  "printingPresses": [],
+  "expenseCategories": [
+    "إيجار",
+    "كهرباء ومياه",
+    "صيانة وإصلاحات",
+    "خامات ومستلزمات",
+    "نقل ولوجستيات",
+    "أكل وضيافة",
+    "مصاريف إدارية",
+    "نثريات وأخرى",
+    "رواتب وعمالة"
+  ],
+  "users": [
+    {
+      "id": "usr-admin",
+      "username": "admin",
+      "name": "مدير النظام",
+      "password": "123",
+      "role": "admin",
+      "permissions": [
+        "all"
+      ]
+    }
+  ],
+  "settings": {
+    "tonPrice3": 35000,
+    "tonPrice5": 55000,
+    "tonPrice7": 55000,
+    "tonPriceManila": 35000,
+    "tonPriceDuplex": 55000,
+    "laborPercent": 10,
+    "profitPercent": 15,
+    "cellophanePrice": 0,
+    "defaultDepositPercent": 30,
+    "minNegotiationDepositPercent": 25,
+    "minimumOrderQuantity": 1000,
+    "productionTime": "4-5 أيام عمل",
+    "freeShippingThreshold": 50000,
+    "deliveryPolicy": "وقت الإنتاج والتسليم حسب سياسة المصنع.",
+    "printingPolicy": "الطباعة حسب إمكانيات المصنع واتفاق العميل.",
+    "designPolicy": "خدمة التصميم حسب سياسة المصنع.",
+    "publicProfile": {
+      "factoryName": "مصنع الكرتون",
+      "publicAddress": "المنطقة الصناعية، جمهورية مصر العربية",
+      "phone": "",
+      "whatsapp": "",
+      "email": "",
+      "workingHours": "من السبت إلى الخميس، من الساعة 9:00 صباحاً حتى 6:00 مساءً",
+      "facebookPage": "",
+      "googleMapsLink": ""
+    },
+    "internalProfile": {
+      "futureAddress": "",
+      "internalNotes": "",
+      "expansionPlans": "",
+      "privateContacts": "",
+      "internalDocuments": ""
+    }
+  },
+  "backups": [],
+  "lastUpdated": 0
+}
